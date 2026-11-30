@@ -16,6 +16,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -79,17 +80,57 @@ public class MedicationOrderSelectCDSService extends CDSService {
 			}
 		}
 
-		drugDrugInteractionTriggers.forEach(trigger -> {
-			CDSCard card = trigger.createRelevantCard(draftMedicationOrderCodings, draftMedicationOrderCodings);
-			if (card != null) {
-				addCodesFromOtherCodingSystemsForDraftMedications(card.getReferenceMedications(), medicationRequests);
-				cards.add(card);
-			}
-		});
+		drugDrugInteractionTriggers.forEach(trigger -> addDrugInteractionCards(trigger, medicationRequests, cards));
 
 		cards.addAll(definedDailyDoseService.checkMedications(medicationRequests));
 
 		return cards;
+	}
+
+	private void addDrugInteractionCards(CDSTrigger trigger, List<MedicationRequest> medicationRequests, List<CDSCard> cards) {
+		Map<String, MedicationRequest> firstSide = getMatchingMedications(trigger, trigger.getMedicationCodings(), medicationRequests);
+		Map<String, MedicationRequest> secondSide = getMatchingMedications(trigger, trigger.getMedication2Codings(), medicationRequests);
+		Set<String> pairIds = new HashSet<>();
+		for (Map.Entry<String, MedicationRequest> first : firstSide.entrySet()) {
+			for (Map.Entry<String, MedicationRequest> second : secondSide.entrySet()) {
+				if (first.getKey().equals(second.getKey())) {
+					continue;
+				}
+				String pairKey = trigger.getCard().getUuid() + "\n"
+						+ Stream.of(first.getKey(), second.getKey()).sorted().collect(Collectors.joining("\n"));
+				String pairId = UUID.nameUUIDFromBytes(pairKey.getBytes(StandardCharsets.UTF_8)).toString();
+				if (!pairIds.add(pairId)) {
+					continue;
+				}
+				CDSCard card = trigger.createRelevantCard(
+						getCodings(Stream.of(second.getValue().getMedicationCodeableConcept())),
+						getCodings(Stream.of(first.getValue().getMedicationCodeableConcept())));
+				if (card != null) {
+					addCodesFromOtherCodingSystemsForDraftMedications(card.getReferenceMedications(), List.of(first.getValue(), second.getValue()));
+					cards.add(new CDSCard(pairId, card.getSummary(), card.getDetail(), card.getIndicator(),
+							card.getSource(), card.getReferenceMedications(), card.getReferenceConditions(), card.getAlertType()));
+				}
+			}
+		}
+	}
+
+	private Map<String, MedicationRequest> getMatchingMedications(CDSTrigger trigger, Collection<Coding> ruleCodings, List<MedicationRequest> medicationRequests) {
+		return medicationRequests.stream()
+				.filter(request -> !trigger.getIntersection(request.getMedicationCodeableConcept().getCoding(), ruleCodings).isEmpty())
+				.collect(Collectors.toMap(this::getMedicationIdentity, Function.identity(), (first, second) -> first, LinkedHashMap::new));
+	}
+
+	private String getMedicationIdentity(MedicationRequest request) {
+		List<Coding> codings = request.getMedicationCodeableConcept().getCoding();
+		String identity = codings.stream()
+				.filter(coding -> "https://fhir.openmrs.org".equals(coding.getSystem()) && coding.hasCode())
+				.map(coding -> coding.getSystem() + "|" + coding.getCode())
+				.sorted()
+				.findFirst()
+				.orElseGet(() -> codings.stream().filter(Coding::hasCode)
+						.map(coding -> coding.getSystem() + "|" + coding.getCode())
+						.distinct().sorted().collect(Collectors.joining("\n")));
+		return UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
 	}
 
 	private void addCodesFromOtherCodingSystemsForConditions(List<CDSReference> referenceConditions, List<Condition> activeDiagnoses) {
@@ -106,26 +147,22 @@ public class MedicationOrderSelectCDSService extends CDSService {
 	}
 
 	private void addCodesFromOtherCodingSystemsForDraftMedications(List<CDSReference> referenceMedications, List<MedicationRequest> draftMedicationOrders) {
-		referenceMedications.forEach(referenceMedication -> {
-			CDSCoding cdsCoding = referenceMedication.getCoding().get(0);
-			Optional<MedicationRequest> optionalMedicationRequest = draftMedicationOrders.stream().filter(medicationRequest -> {
-				List<Coding> codingList = medicationRequest.getMedicationCodeableConcept().getCoding();
-				Optional<Coding> optionalCoding = codingList.stream().filter(coding -> coding.getCode().equals(cdsCoding.getCode()) && coding.getSystem().equals(cdsCoding.getSystem())).findFirst();
-				return optionalCoding.isPresent();
-			}).findFirst();
-			optionalMedicationRequest.ifPresent(getCDSReferenceMedicationReqquestConsumer(referenceMedication));
-		});
-
+		List<CDSReference> references = draftMedicationOrders.stream()
+				.filter(medicationRequest -> referenceMedications.stream().anyMatch(referenceMedication -> {
+					CDSCoding cdsCoding = referenceMedication.getCoding().get(0);
+					return medicationRequest.getMedicationCodeableConcept().getCoding().stream()
+							.anyMatch(coding -> Objects.equals(coding.getCode(), cdsCoding.getCode()) && Objects.equals(coding.getSystem(), cdsCoding.getSystem()));
+				}))
+				.map(medicationRequest -> new CDSReference(medicationRequest.getMedicationCodeableConcept().getCoding().stream()
+						.map(getCodingCDSCodingFunction()).collect(Collectors.toList())))
+				.collect(Collectors.toList());
+		referenceMedications.clear();
+		referenceMedications.addAll(references);
 	}
 
 	@NotNull
 	private Consumer<Condition> getCDSReferenceConditionConsumer(CDSReference reference) {
 		return condition -> reference.setCoding(condition.getCode().getCoding().stream().map(getCodingCDSCodingFunction()).collect(Collectors.toList()));
-	}
-
-	@NotNull
-	private Consumer<MedicationRequest> getCDSReferenceMedicationReqquestConsumer(CDSReference reference) {
-		return medicationRequest -> reference.setCoding(medicationRequest.getMedicationCodeableConcept().getCoding().stream().map(getCodingCDSCodingFunction()).collect(Collectors.toList()));
 	}
 
 	@NotNull
